@@ -10,6 +10,7 @@ local CenterContainer = require("ui/widget/container/centercontainer")
 local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
+local DocSettings = require("docsettings")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local GestureRange = require("ui/gesturerange")
@@ -700,12 +701,23 @@ function Pencil:addRawPoint(x, y)
         color = color:invert()
     end
 
+    -- Highlighter strokes are blended (see drawHighlighterSegment), which takes
+    -- care of night mode itself, so they use the stroke's own color.
+    local is_highlighter = self.current_stroke.tool == TOOL_HIGHLIGHTER
+    if is_highlighter then
+        color = self.current_stroke.color
+    end
+
     -- Draw to framebuffer and track dirty region
     local dirty_x, dirty_y, dirty_w, dirty_h
     if n == 1 then
         -- Draw first point same size as line segments for consistency
         local half_w_draw = math.floor(width / 2)
-        Screen.bb:paintRectRGB32(x - half_w_draw, y - half_w_draw, width, width, color)
+        if is_highlighter then
+            self:drawHighlighterSegment(Screen.bb, x, y, x, y, width, color, self.current_stroke)
+        else
+            Screen.bb:paintRectRGB32(x - half_w_draw, y - half_w_draw, width, width, color)
+        end
         -- Use slightly larger dirty region for refresh padding
         dirty_x = x - half_w
         dirty_y = y - half_w
@@ -714,8 +726,8 @@ function Pencil:addRawPoint(x, y)
     elseif n >= 2 then
         local p1 = self.current_stroke.points[n - 1]
         local p2 = self.current_stroke.points[n]
-        if self.current_stroke.tool == TOOL_HIGHLIGHTER then
-            self:drawHighlighterSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, color)
+        if is_highlighter then
+            self:drawHighlighterSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, color, self.current_stroke)
         else
             self:drawLineSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, color)
         end
@@ -767,6 +779,7 @@ function Pencil:endRawStroke()
             self.current_stroke and #self.current_stroke.points or 0))
     end
     if self.current_stroke and #self.current_stroke.points >= 1 then
+        self.current_stroke._hl_cover = nil  -- only needed while drawing
         self:commitStroke(self.current_stroke)
         table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
         self:assignStrokeToGroup(#self.strokes)
@@ -1581,7 +1594,10 @@ end
 
 -- Handle stylus button and tool events
 function Pencil:onKeyPress(key)
-    local key_str = tostring(key)
+    -- Some Kobo key/Event objects have a __tostring that errors on nil fields;
+    -- guard so a stray key event can't abort this handler mid-eraser-gesture.
+    local ok_str, key_str = pcall(tostring, key)
+    if not ok_str then key_str = "" end
 
     -- Always log key events when debug mode is on (even if not enabled)
     if self.input_debug_mode then
@@ -1630,7 +1646,8 @@ function Pencil:onKeyPress(key)
 end
 
 function Pencil:onKeyRelease(key)
-    local key_str = tostring(key)
+    local ok_str, key_str = pcall(tostring, key)
+    if not ok_str then key_str = "" end
 
     -- Always log key events when debug mode is on (even if not enabled)
     if self.input_debug_mode then
@@ -2664,7 +2681,12 @@ function Pencil:onDrawTouch(ges)
     local width = tool_settings.width
     local color = tool_settings.color
     local half_w = math.floor(width / 2)
-    Screen.bb:paintRectRGB32(ges.pos.x - half_w, ges.pos.y - half_w, width, width, color)
+    if effective_tool == TOOL_HIGHLIGHTER then
+        self:drawHighlighterSegment(Screen.bb, ges.pos.x, ges.pos.y, ges.pos.x, ges.pos.y,
+            width, color, self.current_stroke)
+    else
+        Screen.bb:paintRectRGB32(ges.pos.x - half_w, ges.pos.y - half_w, width, width, color)
+    end
 
     return true
 end
@@ -2878,14 +2900,18 @@ function Pencil:onDrawPan(ges)
         local p2 = self.current_stroke.points[n]
 
         if effective_tool == TOOL_HIGHLIGHTER then
-            self:drawHighlighterSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, color)
+            self:drawHighlighterSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, color, self.current_stroke)
         else
             self:drawLineSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, color)
         end
     elseif n == 1 then
         local p = self.current_stroke.points[1]
         local half_w = math.floor(width / 2)
-        Screen.bb:paintRectRGB32(p.x - half_w, p.y - half_w, width, width, color)
+        if effective_tool == TOOL_HIGHLIGHTER then
+            self:drawHighlighterSegment(Screen.bb, p.x, p.y, p.x, p.y, width, color, self.current_stroke)
+        else
+            Screen.bb:paintRectRGB32(p.x - half_w, p.y - half_w, width, width, color)
+        end
     end
 
     return true
@@ -2932,6 +2958,7 @@ function Pencil:onDrawPanRelease(ges)
     -- Fallback: finalize stroke via gesture system
     if #self.current_stroke.points >= 1 then
         -- Finalize the stroke
+        self.current_stroke._hl_cover = nil  -- only needed while drawing
         self:commitStroke(self.current_stroke)
         self:saveStrokes()
 
@@ -3344,8 +3371,7 @@ end
 
 -- Directory holding per-group preview JPEGs for this document.
 function Pencil:getImagesDir()
-    if not self.ui or not self.ui.doc_settings then return nil end
-    local sidecar_dir = self.ui.doc_settings.doc_sidecar_dir
+    local sidecar_dir = self:getSidecarDir()
     if not sidecar_dir then return nil end
     return sidecar_dir .. "/pencil_images"
 end
@@ -3476,9 +3502,9 @@ function Pencil:renderStrokeOffset(bb, stroke, dx, dy)
         color = color:invert()
     end
 
-    local is_highlighter = (tool == TOOL_HIGHLIGHTER)
-    if is_highlighter then
-        color = stroke.color or Blitbuffer.Color8(0xDD)
+    if tool == TOOL_HIGHLIGHTER then
+        self:renderHighlighterStroke(bb, stroke, width, stroke.color or Blitbuffer.Color8(0xDD), dx, dy)
+        return
     end
 
     if #stroke.points == 1 then
@@ -3489,11 +3515,7 @@ function Pencil:renderStrokeOffset(bb, stroke, dx, dy)
         for i = 2, #stroke.points do
             local p1 = stroke.points[i - 1]
             local p2 = stroke.points[i]
-            if is_highlighter then
-                self:drawHighlighterSegment(bb, p1.x + dx, p1.y + dy, p2.x + dx, p2.y + dy, width, color)
-            else
-                self:drawLineSegment(bb, p1.x + dx, p1.y + dy, p2.x + dx, p2.y + dy, width, color)
-            end
+            self:drawLineSegment(bb, p1.x + dx, p1.y + dy, p2.x + dx, p2.y + dy, width, color)
         end
     end
 end
@@ -4621,11 +4643,56 @@ function Pencil:drawLineSegment(bb, x1, y1, x2, y2, width, color)
     self:drawThickLine(bb, x1, y1, x2, y2, width, color)
 end
 
--- Render a highlighter segment (semi-transparent, wider)
-function Pencil:drawHighlighterSegment(bb, x1, y1, x2, y2, width, color)
-    -- Highlighter is drawn as a lighter gray to simulate transparency on e-ink
-    local highlight_color = color or Blitbuffer.Color8(0xDD)
-    self:drawThickLine(bb, x1, y1, x2, y2, width, highlight_color)
+-- Blend one highlighter rectangle onto bb the way KOReader draws its own
+-- highlights (ReaderView:drawHighlightRect): multiply, so the paper takes the
+-- color and the text stays readable. On an inverted buffer (software night
+-- mode) multiplying onto black does nothing, so blend OVER instead.
+function Pencil:blendHighlighterRect(bb, x, y, w, h, color)
+    if bb.getInverse and bb:getInverse() == 1 and bb.blendRectRGB32 then
+        local c = color:getColorRGB32()
+        local lighten = G_reader_settings:readSetting("highlight_lighten_factor") or 0.2
+        bb:blendRectRGB32(x, y, w, h,
+            Blitbuffer.ColorRGB32(c.r, c.g, c.b, math.floor(0xFF * lighten)):invert())
+    elseif bb.multiplyRectRGB then
+        bb:multiplyRectRGB(x, y, w, h, color)
+    else
+        bb:paintRectRGB32(x, y, w, h, color)
+    end
+end
+
+-- Blend highlighter coverage rows (see Geometry.addSegmentRows) onto bb.
+function Pencil:paintHighlighterRows(bb, rows, color, dx, dy)
+    dx, dy = dx or 0, dy or 0
+    for _, r in ipairs(PencilGeometry.rowsToRects(rows)) do
+        self:blendHighlighterRect(bb, r.x + dx, r.y + dy, r.w, r.h, color)
+    end
+end
+
+-- A whole highlighter stroke, blending each pixel it covers exactly once
+-- (overlapping squares blended separately would leave dark blotches).
+function Pencil:renderHighlighterStroke(bb, stroke, width, color, dx, dy)
+    local rows = {}
+    local pts = stroke.points
+    if #pts == 1 then
+        PencilGeometry.addSegmentRows(rows, pts[1].x, pts[1].y, pts[1].x, pts[1].y, width)
+    else
+        for i = 2, #pts do
+            PencilGeometry.addSegmentRows(rows, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y, width)
+        end
+    end
+    self:paintHighlighterRows(bb, PencilGeometry.mergeRows(rows), color, dx, dy)
+end
+
+-- The newest segment of a highlighter stroke being drawn. Only blends the
+-- pixels the stroke hasn't covered yet, tracked on the stroke in memory
+-- (`_hl_cover`, never saved), so it looks the same live as when repainted.
+function Pencil:drawHighlighterSegment(bb, x1, y1, x2, y2, width, color, stroke)
+    local rows = PencilGeometry.mergeRows(PencilGeometry.addSegmentRows({}, x1, y1, x2, y2, width))
+    if stroke then
+        stroke._hl_cover = stroke._hl_cover or {}
+        rows = PencilGeometry.subtractCover(stroke._hl_cover, rows)
+    end
+    self:paintHighlighterRows(bb, rows, color or Blitbuffer.Color8(0xDD))
 end
 
 -- Check if a point is near a stroke (for eraser)
@@ -4745,11 +4812,11 @@ function Pencil:renderStroke(bb, stroke)
         color = color:invert()
     end
 
-    -- Highlighter uses lighter color
-    local is_highlighter = (tool == TOOL_HIGHLIGHTER)
-    if is_highlighter then
-        -- For highlighter, use stored color or default gray
-        color = stroke.color or Blitbuffer.Color8(0xDD)
+    -- Highlighter: blended onto the page (stored color or the default gray);
+    -- the blend itself handles night mode.
+    if tool == TOOL_HIGHLIGHTER then
+        self:renderHighlighterStroke(bb, stroke, width, stroke.color or Blitbuffer.Color8(0xDD))
+        return
     end
 
     if #stroke.points == 1 then
@@ -4762,11 +4829,7 @@ function Pencil:renderStroke(bb, stroke)
         for i = 2, #stroke.points do
             local p1 = stroke.points[i - 1]
             local p2 = stroke.points[i]
-            if is_highlighter then
-                self:drawHighlighterSegment(bb, p1.x, p1.y, p2.x, p2.y, width, color)
-            else
-                self:drawLineSegment(bb, p1.x, p1.y, p2.x, p2.y, width, color)
-            end
+            self:drawLineSegment(bb, p1.x, p1.y, p2.x, p2.y, width, color)
         end
     end
 end
@@ -4889,13 +4952,39 @@ function Pencil:paintTo(bb, x, y)
     end
 end
 
+-- The folder this book's ink lives in: the one KOReader keeps the book's
+-- metadata in, per "Book metadata location" (next to the book, in
+-- docsettings/, or in hash/). Before #12 this was always the folder next to
+-- the book.
+--
+-- Resolved once per document path, so changing the setting mid-book doesn't
+-- split the ink across two folders: it moves on the next open, which is also
+-- when KOReader moves its own metadata (DocSettings:flush on close).
+function Pencil:getSidecarDir()
+    local ui = self.ui
+    if not ui then return nil end
+    local doc_path = ui.document and ui.document.file
+    local cache = self._sidecar_dir_cache
+    if cache and cache.path == doc_path then return cache.dir end
+
+    local dir
+    if type(doc_path) == "string" and doc_path ~= "" then
+        local ok, preferred = pcall(DocSettings.getSidecarDir, DocSettings, doc_path)
+        if ok and type(preferred) == "string" and preferred ~= "" then
+            dir = preferred
+        end
+    end
+    -- Fallback when the document path isn't known yet.
+    dir = dir or (ui.doc_settings and ui.doc_settings.doc_sidecar_dir)
+    if dir and doc_path then
+        self._sidecar_dir_cache = { path = doc_path, dir = dir }
+    end
+    return dir
+end
+
 -- Get the pencil strokes file path for this document
 function Pencil:getStrokesFilePath()
-    if not self.ui or not self.ui.doc_settings then
-        logger.warn("Pencil: doc_settings not available")
-        return nil
-    end
-    local sidecar_dir = self.ui.doc_settings.doc_sidecar_dir
+    local sidecar_dir = self:getSidecarDir()
     if sidecar_dir then
         return sidecar_dir .. "/pencil_strokes.lua"
     end
@@ -4911,9 +5000,70 @@ function Pencil:rememberStrokesFilePath(filepath)
     end
 end
 
--- Recover pencil_strokes.lua after KOReader moves metadata.lua to a new
--- sidecar following a document rename. Both paths are assumed to be on the
--- same filesystem, so os.rename provides an atomic move.
+-- Move a file. os.rename is atomic but only works within one filesystem; a
+-- book on an SD card with its metadata in docsettings/ on internal storage
+-- needs a copy. The original is only removed once a complete copy exists, so
+-- a failed move never loses it. Returns true, or nil and an error.
+local function moveFile(from, to)
+    local ok, err = os.rename(from, to)
+    if ok then return true end
+    local copy_err = require("ffi/util").copyFile(from, to)
+    local size = lfs.attributes(from, "size")
+    if copy_err or not size or lfs.attributes(to, "size") ~= size then
+        os.remove(to)
+        return nil, copy_err or err or "incomplete copy"
+    end
+    os.remove(from)
+    return true
+end
+
+-- Move a folder of files (pencil_images/ is flat). Files that fail to move
+-- stay where they were.
+local function moveDir(from, to)
+    if os.rename(from, to) then return true end
+    if not require("util").makePath(to) then return nil, "cannot create " .. to end
+    local all_ok = true
+    for name in lfs.dir(from) do
+        if name ~= "." and name ~= ".." then
+            if not moveFile(from .. "/" .. name, to .. "/" .. name) then all_ok = false end
+        end
+    end
+    if all_ok then lfs.rmdir(from) end
+    return all_ok or nil, "some files could not be moved"
+end
+
+-- Where this book's ink was saved before, if not where it belongs now: the
+-- path remembered in its metadata (set on every save), or otherwise any of the
+-- three places KOReader can keep a book's metadata.
+function Pencil:findPreviousStrokesFile(current)
+    local settings = self.ui and self.ui.doc_settings
+    local remembered = settings and settings:readSetting(STROKES_PATH_SETTING)
+    if type(remembered) == "string" and remembered ~= "" and remembered ~= current
+            and lfs.attributes(remembered, "mode") == "file" then
+        return remembered
+    end
+    local doc_path = self.ui and self.ui.document and self.ui.document.file
+    if type(doc_path) ~= "string" then return nil end
+    local locations = { "doc", "dir" }
+    -- The hash location means hashing the book, so only look there when
+    -- KOReader says some book uses it.
+    local ok_hash, hash_used = pcall(DocSettings.isHashLocationEnabled)
+    if ok_hash and hash_used == true then locations[3] = "hash" end
+    for _, location in ipairs(locations) do
+        local ok, dir = pcall(DocSettings.getSidecarDir, DocSettings, doc_path, location)
+        if ok and type(dir) == "string" and dir ~= "" then
+            local candidate = dir .. "/pencil_strokes.lua"
+            if candidate ~= current and lfs.attributes(candidate, "mode") == "file" then
+                return candidate
+            end
+        end
+    end
+    return nil
+end
+
+-- Bring pencil_strokes.lua (and the annotation previews) to where this book's
+-- ink belongs now, when it was saved somewhere else: after the book was
+-- renamed or moved, or after "Book metadata location" changed (#12).
 function Pencil:migrateStrokesFileIfNeeded()
     local current = self:getStrokesFilePath()
     local settings = self.ui and self.ui.doc_settings
@@ -4924,18 +5074,31 @@ function Pencil:migrateStrokesFileIfNeeded()
         return current
     end
 
-    local previous = settings:readSetting(STROKES_PATH_SETTING)
-    if type(previous) ~= "string" or previous == "" or previous == current
-            or lfs.attributes(previous, "mode") ~= "file" then
-        return current
+    local previous = self:findPreviousStrokesFile(current)
+    if not previous then return current end
+
+    -- The new sidecar folder may not exist yet: KOReader only creates it when
+    -- it next saves the book's metadata.
+    local new_sidecar = current:match("^(.*)/[^/]+$")
+    if new_sidecar and lfs.attributes(new_sidecar, "mode") ~= "directory" then
+        local made, make_err = require("util").makePath(new_sidecar)
+        if not made then
+            logger.warn("Pencil: cannot create sidecar folder", new_sidecar, "error:", make_err,
+                "- keeping ink at", previous)
+            self._sidecar_dir_cache = { path = self.ui.document.file,
+                dir = previous:match("^(.*)/[^/]+$") }
+            return previous
+        end
     end
 
     local old_sidecar = previous:match("^(.*)/[^/]+$")
-    local moved, err = os.rename(previous, current)
+    local moved, err = moveFile(previous, current)
     if not moved then
+        -- Keep using the old file rather than starting an empty one here.
         logger.warn("Pencil: failed to move strokes file from", previous,
             "to", current, "error:", err)
-        return current
+        self._sidecar_dir_cache = { path = self.ui.document.file, dir = old_sidecar }
+        return previous
     end
 
     self:rememberStrokesFilePath(current)
@@ -4949,7 +5112,7 @@ function Pencil:migrateStrokesFileIfNeeded()
         local old_images = old_sidecar .. "/pencil_images"
         if lfs.attributes(old_images, "mode") == "directory"
                 and not lfs.attributes(new_images, "mode") then
-            local moved_images, images_err = os.rename(old_images, new_images)
+            local moved_images, images_err = moveDir(old_images, new_images)
             if moved_images then
                 logger.info("Pencil: moved annotation images to", new_images)
             else
@@ -4959,12 +5122,18 @@ function Pencil:migrateStrokesFileIfNeeded()
         end
     end
 
-    -- rmdir only succeeds when the legacy sidecar is empty. If KOReader or
-    -- another plugin left data there, it is preserved without extra handling.
+    -- Remove the old sidecar folder if that left it empty (KOReader's own
+    -- helper only ever removes empty folders). If KOReader or another plugin
+    -- still keeps data there, it stays.
     if old_sidecar then
-        local removed = lfs.rmdir(old_sidecar)
-        if removed then
-            logger.info("Pencil: removed empty legacy sidecar", old_sidecar)
+        -- KOReader's helper also prunes the empty parent folders it made under
+        -- docsettings/ or hash/; plain rmdir is the fallback.
+        pcall(DocSettings.removeSidecarDir, old_sidecar)
+        if lfs.attributes(old_sidecar, "mode") == "directory" then
+            lfs.rmdir(old_sidecar)
+        end
+        if lfs.attributes(old_sidecar, "mode") ~= "directory" then
+            logger.info("Pencil: removed empty old sidecar", old_sidecar)
         end
     end
 
